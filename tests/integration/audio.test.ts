@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -14,6 +16,8 @@ import {
   FIXTURES_DIR,
   TestWorkspace,
 } from '../test-helpers.js';
+
+const execFileAsync = promisify(execFile);
 
 describe('Integration: Music & Audiobooks Media Processor', () => {
   let ws: TestWorkspace;
@@ -226,6 +230,111 @@ describe('Integration: Music & Audiobooks Media Processor', () => {
     expect(after.tags.series_part).toBe('1');
     expect(after.unwantedTags.comment).toBeUndefined();
     expect(after.hasEmbeddedCover).toBe(true);
+  });
+
+  it('processes MP3-encoded M4B audiobooks without ipod muxer failure and preserves chapter titles', async () => {
+    const mp3Source = path.join(FIXTURES_DIR, 'audio/sample.mp3');
+    const coverPng = path.join(FIXTURES_DIR, 'extras/cover_highres.png');
+    const chapterMetaPath = path.join(ws.downloadsDir, 'chapters.txt');
+    fs.writeFileSync(
+      chapterMetaPath,
+      [
+        ';FFMETADATA1',
+        'comment=Unwanted Podcast Comment',
+        '[CHAPTER]',
+        'TIMEBASE=1/1000',
+        'START=0',
+        'END=500',
+        'title=Chapter 1 - The Beginning',
+        '[CHAPTER]',
+        'TIMEBASE=1/1000',
+        'START=500',
+        'END=1000',
+        'title=Chapter 2 - The Dragon',
+      ].join('\n')
+    );
+
+    const mp3M4bPath = path.join(ws.downloadsDir, 'podcast/saga1.m4b');
+    fs.mkdirSync(path.dirname(mp3M4bPath), { recursive: true });
+
+    // Create an MP3-in-MP4 .m4b file with embedded PNG cover and chapters
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-v',
+      'error',
+      '-i',
+      mp3Source,
+      '-i',
+      coverPng,
+      '-i',
+      chapterMetaPath,
+      '-map',
+      '0:a',
+      '-map',
+      '1:v:0',
+      '-map_metadata',
+      '2',
+      '-map_chapters',
+      '2',
+      '-c:a',
+      'copy',
+      '-c:v',
+      'copy',
+      '-disposition:v:0',
+      'attached_pic',
+      '-f',
+      'mp4',
+      mp3M4bPath,
+    ]);
+
+    const destM4b = path.join(
+      ws.libraryDirs.audiobooks,
+      'Author/Saga 1/Saga 1.m4b'
+    );
+
+    await writeAudioFileWithTagsAndCover({
+      sourcePath: mp3M4bPath,
+      destinationPath: destM4b,
+      mediaType: 'audiobooks',
+      tags: {
+        author: 'Jovem Nerd',
+        narrator: 'Alexandre Ottoni',
+        book_title: 'Nerdcast RPG #1 - Ghanor Vol. 1',
+        series: 'Nerdcast RPG',
+        series_part: '1',
+        year: '2011',
+        genre: 'Adventure',
+        language: 'pt-BR',
+      },
+      removeSourceAfterWrite: false,
+    });
+
+    const after = await inspectAudioFile(destM4b, 'audiobooks', audiobookTags);
+    expect(after.tags.author).toBe('Jovem Nerd');
+    expect(after.tags.book_title).toBe('Nerdcast RPG #1 - Ghanor Vol. 1');
+    expect(after.tags.series).toBe('Nerdcast RPG');
+    expect(after.tags.series_part).toBe('1');
+    expect(after.unwantedTags.comment).toBeUndefined();
+    expect(after.hasEmbeddedCover).toBe(true);
+
+    // Verify codec remained MP3 (no re-encode) and chapter titles were preserved
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-print_format',
+      'json',
+      '-show_streams',
+      '-show_chapters',
+      destM4b,
+    ]);
+    const probed = JSON.parse(stdout);
+    const audioStream = probed.streams.find(
+      (s: { codec_type: string }) => s.codec_type === 'audio'
+    );
+    expect(audioStream?.codec_name).toBe('mp3');
+    expect(probed.chapters).toHaveLength(2);
+    expect(probed.chapters[0].tags.title).toBe('Chapter 1 - The Beginning');
+    expect(probed.chapters[1].tags.title).toBe('Chapter 2 - The Dragon');
   });
 
   it('handles corrupted or non-existent audio files gracefully without crashing', async () => {

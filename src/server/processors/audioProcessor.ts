@@ -512,11 +512,18 @@ export async function writeAudioFileWithTagsAndCover(options: {
     }
   }
 
-  // Strip all previous metadata from container and streams
-  ffmpegArgs.push('-map_metadata', '-1');
+  // Strip previous container and audio-stream metadata while preserving chapter titles
+  ffmpegArgs.push('-map_metadata:g', '-1');
+  ffmpegArgs.push('-map_metadata:s:a', '-1');
+  ffmpegArgs.push('-map_chapters', '0');
   ffmpegArgs.push(
     ...buildFfmpegMetadataArgs(mediaType, tags, preservedExtraTags)
   );
+  if (ext === '.m4b' || ext === '.m4a') {
+    // Use the standard mp4 muxer instead of ffmpeg's default `ipod` muxer for .m4a/.m4b,
+    // which rejects non-AAC/ALAC streams such as MP3 audio muxed inside .m4b audiobooks.
+    ffmpegArgs.push('-f', 'mp4');
+  }
   ffmpegArgs.push(tempOutput);
 
   try {
