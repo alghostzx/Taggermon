@@ -37,11 +37,19 @@ function renderTokensInChunk(
       let strVal = String(raw).trim();
       if (padWidthStr) {
         const padWidth = parseInt(padWidthStr, 10);
-        const numericMatch = strVal.match(/^\d+/);
-        if (numericMatch) {
-          strVal = numericMatch[0].padStart(padWidth, '0');
+        const rangeMatch = strVal.match(
+          /^(\d+)(\.\d+)?\s*-\s*(\d+)(\.\d+)?$/
+        );
+        if (rangeMatch) {
+          const [, startInt, startDec = '', endInt, endDec = ''] = rangeMatch;
+          strVal = `${startInt.padStart(padWidth, '0')}${startDec}-${endInt.padStart(padWidth, '0')}${endDec}`;
         } else {
-          strVal = strVal.padStart(padWidth, '0');
+          const numericMatch = strVal.match(/^(\d+)(.*)$/);
+          if (numericMatch) {
+            strVal = `${numericMatch[1].padStart(padWidth, '0')}${numericMatch[2]}`;
+          } else {
+            strVal = strVal.padStart(padWidth, '0');
+          }
         }
       }
       return sanitizeSegment(strVal);
@@ -149,10 +157,13 @@ export function parseTagsFromPattern(
           usedGroupNames.add(key);
 
           const groupPrefix = isDuplicate ? '?:' : `?<${key}>`;
-          if (padStr) {
-            out += `(${groupPrefix}\\d+)`;
+          if (key === 'number') {
+            // Support integer, decimal (e.g. 10.5), and chapter range (e.g. 1-5 or 001-005)
+            out += `(${groupPrefix}\\d+(?:\\.\\d+)?(?:-\\d+(?:\\.\\d+)?)?)`;
+          } else if (padStr) {
+            out += `(${groupPrefix}\\d+(?:\\.\\d+)?)`;
           } else if (
-            ['year', 'track', 'disc', 'season', 'episode', 'number', 'volume', 'series_part'].includes(
+            ['year', 'track', 'disc', 'season', 'episode', 'volume', 'series_part'].includes(
               key
             )
           ) {
@@ -190,12 +201,33 @@ export function parseTagsFromPattern(
     for (const [k, v] of Object.entries(match.groups)) {
       if (v !== undefined && v !== '') {
         if (k === 'ext') continue;
-        // Strip leading zeros for pure integers except year
+        // Strip leading zeros for numeric fields (including decimals and chapter ranges) except year
         if (
-          ['track', 'disc', 'season', 'episode', 'number', 'volume', 'series_part'].includes(k) &&
-          /^\d+$/.test(v)
+          ['track', 'disc', 'season', 'episode', 'number', 'volume', 'series_part'].includes(k)
         ) {
-          extracted[k] = String(parseInt(v, 10));
+          const trimmed = v.trim();
+          if (/^\d+$/.test(trimmed)) {
+            extracted[k] = String(parseInt(trimmed, 10));
+          } else if (/^\d+\.\d+$/.test(trimmed)) {
+            const [intPart, decPart] = trimmed.split('.');
+            extracted[k] = `${parseInt(intPart, 10)}.${decPart}`;
+          } else if (
+            k === 'number' &&
+            /^\d+(?:\.\d+)?-\d+(?:\.\d+)?$/.test(trimmed)
+          ) {
+            extracted[k] = trimmed
+              .split('-')
+              .map((part) => {
+                if (part.includes('.')) {
+                  const [iPart, dPart] = part.split('.');
+                  return `${parseInt(iPart, 10)}.${dPart}`;
+                }
+                return String(parseInt(part, 10));
+              })
+              .join('-');
+          } else {
+            extracted[k] = trimmed;
+          }
         } else {
           extracted[k] = v.trim();
         }

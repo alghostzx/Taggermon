@@ -72,6 +72,25 @@ describe('Unit: Template Engine & Heuristic Library Sampler', () => {
     expect(mangaDest.fullRelativePath).toBe(
       'Berserk/Vol. 12/Berserk - Vol. 12 Cap. 095 - Eclipse.cbz'
     );
+
+    // Preserve decimal chapters (10.5) and chapter ranges (1-5) when zero-padding {number:03}
+    const mangaDecimal = formatDestinationRelativePath(
+      '{series}[/Vol. {volume:02}]',
+      '{series} - [Vol. {volume:02} ]Cap. {number:03}[ - {title}].{ext}',
+      { series: 'Berserk', volume: '2', number: '10.5', title: 'Extra' },
+      '.cbz'
+    );
+    expect(mangaDecimal.filename).toBe(
+      'Berserk - Vol. 02 Cap. 010.5 - Extra.cbz'
+    );
+
+    const mangaRange = formatDestinationRelativePath(
+      '{series}[/Vol. {volume:02}]',
+      '{series} - [Vol. {volume:02} ]Cap. {number:03}[ - {title}].{ext}',
+      { series: 'Berserk', volume: '1', number: '1-5' },
+      '.cbz'
+    );
+    expect(mangaRange.filename).toBe('Berserk - Vol. 01 Cap. 001-005.cbz');
   });
 
   it('parses tags from filenames and paths with optional blocks and duplicate tokens', () => {
@@ -85,6 +104,30 @@ describe('Unit: Template Engine & Heuristic Library Sampler', () => {
       volume: '3',
       number: '25',
       title: 'A Hora',
+    });
+
+    expect(
+      parseTagsFromPattern(
+        'Berserk - Vol. 01 Cap. 001-005 - Arco 1.cbz',
+        '{series} - [Vol. {volume:02} ]Cap. {number:03}[ - {title}].{ext}'
+      )
+    ).toEqual({
+      series: 'Berserk',
+      volume: '1',
+      number: '1-5',
+      title: 'Arco 1',
+    });
+
+    expect(
+      parseTagsFromPattern(
+        'Berserk - Vol. 02 Cap. 010.5 - Extra.cbz',
+        '{series} - [Vol. {volume:02} ]Cap. {number:03}[ - {title}].{ext}'
+      )
+    ).toEqual({
+      series: 'Berserk',
+      volume: '2',
+      number: '10.5',
+      title: 'Extra',
     });
 
     expect(

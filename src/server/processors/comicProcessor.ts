@@ -112,6 +112,8 @@ const IMAGE_EXTENSIONS = new Set([
 
 const COMIC_INFO_TO_TAG_KEY: Record<string, string> = {
   Series: 'series',
+  SeriesSort: 'series_sort',
+  LocalizedSeries: 'localized_series',
   Publisher: 'publisher',
   Writer: 'writer',
   Penciller: 'penciller',
@@ -120,6 +122,7 @@ const COMIC_INFO_TO_TAG_KEY: Record<string, string> = {
   Number: 'number',
   Count: 'count',
   Title: 'title',
+  Format: 'format',
   Genre: 'genre',
   LanguageISO: 'language',
   Manga: 'manga',
@@ -128,6 +131,8 @@ const COMIC_INFO_TO_TAG_KEY: Record<string, string> = {
 
 const TAG_KEY_TO_COMIC_INFO: Record<string, string> = {
   series: 'Series',
+  series_sort: 'SeriesSort',
+  localized_series: 'LocalizedSeries',
   publisher: 'Publisher',
   writer: 'Writer',
   penciller: 'Penciller',
@@ -136,6 +141,7 @@ const TAG_KEY_TO_COMIC_INFO: Record<string, string> = {
   number: 'Number',
   count: 'Count',
   title: 'Title',
+  format: 'Format',
   genre: 'Genre',
   language: 'LanguageISO',
   manga: 'Manga',
@@ -230,7 +236,10 @@ export function buildComicInfoXml(
   for (const [tagKey, xmlNodeName] of Object.entries(TAG_KEY_TO_COMIC_INFO)) {
     const val = tags[tagKey];
     if (val !== undefined && val !== null && String(val).trim() !== '') {
-      if (['year', 'volume'].includes(tagKey) && /^\d+$/.test(String(val).trim())) {
+      if (
+        ['year', 'volume', 'count'].includes(tagKey) &&
+        /^\d+$/.test(String(val).trim())
+      ) {
         comicInfoObj[xmlNodeName] = parseInt(String(val).trim(), 10);
       } else {
         comicInfoObj[xmlNodeName] = String(val).trim();

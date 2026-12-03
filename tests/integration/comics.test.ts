@@ -169,6 +169,86 @@ describe('Integration: Comics & Manga Media Processor', () => {
     expect(parsed.unwantedTags).toEqual({});
   });
 
+  it('writes Kavita-compatible ComicInfo.xml at root with LocalizedSeries, SeriesSort, Format, Count, decimal and range Number', async () => {
+    const srcCbz = ws.copyFixture(
+      'comics/sample.cbz',
+      path.join(ws.downloadsDir, 'manga_kavita/vol01.cbz')
+    );
+
+    const destRange = path.join(
+      ws.libraryDirs.manga,
+      'Berserk/Vol. 01/Berserk - Vol. 01 Cap. 001-005.cbz'
+    );
+    await processComicOrMangaFile({
+      sourcePath: srcCbz,
+      destinationPath: destRange,
+      tags: {
+        series: 'Berserk',
+        localized_series: 'Berserk (Edição de Luxo)',
+        series_sort: 'Berserk',
+        volume: '1',
+        number: '1-5',
+        title: 'O Espadachim Negro',
+        count: '42',
+        format: 'Omnibus',
+        manga: 'YesAndRightToLeft',
+      },
+      removeSourceAfterWrite: false,
+    });
+
+    const zipRange = new AdmZip(destRange);
+    const exactRootEntry = zipRange
+      .getEntries()
+      .find((e) => e.entryName === 'ComicInfo.xml');
+    expect(exactRootEntry).toBeDefined();
+    const rawXml = exactRootEntry!.getData().toString('utf8');
+    expect(rawXml).toContain('<Series>Berserk</Series>');
+    expect(rawXml).toContain(
+      '<LocalizedSeries>Berserk (Edição de Luxo)</LocalizedSeries>'
+    );
+    expect(rawXml).toContain('<SeriesSort>Berserk</SeriesSort>');
+    expect(rawXml).toContain('<Volume>1</Volume>');
+    expect(rawXml).toContain('<Number>1-5</Number>');
+    expect(rawXml).toContain('<Title>O Espadachim Negro</Title>');
+    expect(rawXml).toContain('<Count>42</Count>');
+    expect(rawXml).toContain('<Format>Omnibus</Format>');
+
+    const reRead = await inspectComicOrMangaFile(destRange, mangaTags);
+    expect(reRead.tags).toMatchObject({
+      series: 'Berserk',
+      localized_series: 'Berserk (Edição de Luxo)',
+      series_sort: 'Berserk',
+      volume: '1',
+      number: '1-5',
+      title: 'O Espadachim Negro',
+      count: '42',
+      format: 'Omnibus',
+      manga: 'YesAndRightToLeft',
+    });
+    expect(reRead.unwantedTags).toEqual({});
+
+    // Also verify decimal chapter numbers (e.g. 10.5) with Special format
+    const destDecimal = path.join(
+      ws.libraryDirs.manga,
+      'Berserk/Vol. 02/Berserk - Vol. 02 Cap. 010.5.cbz'
+    );
+    await processComicOrMangaFile({
+      sourcePath: srcCbz,
+      destinationPath: destDecimal,
+      tags: {
+        series: 'Berserk',
+        volume: '2',
+        number: '10.5',
+        title: 'Capítulo Extra',
+        format: 'Special',
+      },
+      removeSourceAfterWrite: false,
+    });
+    const reReadDecimal = await inspectComicOrMangaFile(destDecimal, mangaTags);
+    expect(reReadDecimal.tags.number).toBe('10.5');
+    expect(reReadDecimal.tags.format).toBe('Special');
+  });
+
   it('handles PDF comics/manga by organizing path and filename only without modifying internal bytes', async () => {
     const srcPdf = ws.copyFixture(
       'books/sample_document.pdf',
