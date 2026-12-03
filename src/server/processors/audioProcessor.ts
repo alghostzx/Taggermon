@@ -26,6 +26,101 @@ const TECHNICAL_TAG_KEYS = new Set([
   'bitrate',
 ]);
 
+const ISO_639_1_TO_2: Record<string, string> = {
+  ar: 'ara',
+  bg: 'bul',
+  ca: 'cat',
+  cs: 'ces',
+  da: 'dan',
+  de: 'deu',
+  el: 'ell',
+  en: 'eng',
+  es: 'spa',
+  eu: 'eus',
+  fi: 'fin',
+  fr: 'fra',
+  gl: 'glg',
+  he: 'heb',
+  hi: 'hin',
+  hr: 'hrv',
+  hu: 'hun',
+  id: 'ind',
+  it: 'ita',
+  ja: 'jpn',
+  jp: 'jpn',
+  ko: 'kor',
+  la: 'lat',
+  nl: 'nld',
+  no: 'nor',
+  pl: 'pol',
+  pt: 'por',
+  ro: 'ron',
+  ru: 'rus',
+  sk: 'slk',
+  sl: 'slv',
+  sr: 'srp',
+  sv: 'swe',
+  th: 'tha',
+  tr: 'tur',
+  uk: 'ukr',
+  vi: 'vie',
+  zh: 'zho',
+};
+
+const LANGUAGE_NAME_TO_ISO_639_2: Record<string, string> = {
+  portuguese: 'por',
+  portugues: 'por',
+  'português': 'por',
+  english: 'eng',
+  ingles: 'eng',
+  'inglês': 'eng',
+  spanish: 'spa',
+  espanhol: 'spa',
+  french: 'fra',
+  frances: 'fra',
+  'francês': 'fra',
+  german: 'deu',
+  alemao: 'deu',
+  'alemão': 'deu',
+  italian: 'ita',
+  italiano: 'ita',
+  japanese: 'jpn',
+  japones: 'jpn',
+  'japonês': 'jpn',
+  chinese: 'zho',
+  chines: 'zho',
+  'chinês': 'zho',
+  korean: 'kor',
+  coreano: 'kor',
+  russian: 'rus',
+  russo: 'rus',
+};
+
+/**
+ * Converts a user-supplied language tag (e.g. `pt-BR`, `en`, `por`, `Portuguese`)
+ * into a 3-letter ISO 639-2 code accepted by MP4/M4A/M4B `mdhd` audio stream headers.
+ */
+export function toIso639_2LanguageCode(input?: string): string | null {
+  if (!input) return null;
+  const cleaned = input.trim().toLowerCase();
+  if (!cleaned || cleaned === 'und') return null;
+
+  if (LANGUAGE_NAME_TO_ISO_639_2[cleaned]) {
+    return LANGUAGE_NAME_TO_ISO_639_2[cleaned];
+  }
+
+  // Handle BCP-47 tags like pt-BR, en_US, zh-Hans-CN
+  const primary = cleaned.split(/[-_\s]/)[0];
+  if (ISO_639_1_TO_2[primary]) {
+    return ISO_639_1_TO_2[primary];
+  }
+  if (/^[a-z]{3}$/.test(primary) && primary !== 'und') {
+    return primary;
+  }
+
+  return null;
+}
+
 /**
  * Maps raw ffprobe metadata tag keys to our normalized template keys for Music and Audiobooks.
  */
@@ -201,6 +296,12 @@ export async function inspectAudioFile(
     for (const [rawKey, rawValue] of Object.entries(rawTags)) {
       const lowerKey = rawKey.toLowerCase().trim();
       if (TECHNICAL_TAG_KEYS.has(lowerKey)) continue;
+      if (
+        (lowerKey === 'language' || lowerKey === 'lang') &&
+        rawValue.trim().toLowerCase() === 'und'
+      ) {
+        continue;
+      }
       if (lowerKey === 'metadata_block_picture') {
         hasEmbeddedCover = true;
         continue;
@@ -520,6 +621,14 @@ export async function writeAudioFileWithTagsAndCover(options: {
     ...buildFfmpegMetadataArgs(mediaType, tags, preservedExtraTags)
   );
   if (ext === '.m4b' || ext === '.m4a') {
+    // MP4/M4A/M4B containers store audio track language in the stream `mdhd` atom
+    // as a 3-letter ISO 639-2 code; otherwise ffmpeg defaults the stream to `und`.
+    const isoLang = toIso639_2LanguageCode(
+      tags.language || preservedExtraTags.language
+    );
+    if (isoLang) {
+      ffmpegArgs.push('-metadata:s:a', `language=${isoLang}`);
+    }
     // Use the standard mp4 muxer instead of ffmpeg's default `ipod` muxer for .m4a/.m4b,
     // which rejects non-AAC/ALAC streams such as MP3 audio muxed inside .m4b audiobooks.
     ffmpegArgs.push('-f', 'mp4');

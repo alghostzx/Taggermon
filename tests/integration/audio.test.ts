@@ -228,6 +228,7 @@ describe('Integration: Music & Audiobooks Media Processor', () => {
     expect(after.tags.narrator).toBe('Rob Inglis');
     expect(after.tags.series).toBe('The Lord of the Rings');
     expect(after.tags.series_part).toBe('1');
+    expect(after.tags.language).toBe('eng');
     expect(after.unwantedTags.comment).toBeUndefined();
     expect(after.hasEmbeddedCover).toBe(true);
   });
@@ -287,6 +288,14 @@ describe('Integration: Music & Audiobooks Media Processor', () => {
       mp3M4bPath,
     ]);
 
+    // Before tagging, MP4 default `und` stream language should be ignored
+    const before = await inspectAudioFile(
+      mp3M4bPath,
+      'audiobooks',
+      audiobookTags
+    );
+    expect(before.tags.language).toBeUndefined();
+
     const destM4b = path.join(
       ws.libraryDirs.audiobooks,
       'Author/Saga 1/Saga 1.m4b'
@@ -314,10 +323,11 @@ describe('Integration: Music & Audiobooks Media Processor', () => {
     expect(after.tags.book_title).toBe('Nerdcast RPG #1 - Ghanor Vol. 1');
     expect(after.tags.series).toBe('Nerdcast RPG');
     expect(after.tags.series_part).toBe('1');
+    expect(after.tags.language).toBe('por');
     expect(after.unwantedTags.comment).toBeUndefined();
     expect(after.hasEmbeddedCover).toBe(true);
 
-    // Verify codec remained MP3 (no re-encode) and chapter titles were preserved
+    // Verify codec remained MP3 (no re-encode), stream language is `por`, and chapter titles were preserved
     const { stdout } = await execFileAsync('ffprobe', [
       '-v',
       'error',
@@ -332,6 +342,7 @@ describe('Integration: Music & Audiobooks Media Processor', () => {
       (s: { codec_type: string }) => s.codec_type === 'audio'
     );
     expect(audioStream?.codec_name).toBe('mp3');
+    expect(audioStream?.tags?.language).toBe('por');
     expect(probed.chapters).toHaveLength(2);
     expect(probed.chapters[0].tags.title).toBe('Chapter 1 - The Beginning');
     expect(probed.chapters[1].tags.title).toBe('Chapter 2 - The Dragon');
