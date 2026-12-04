@@ -4,9 +4,139 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { moveFileSyncFast } from '../fsUtils.js';
 
 const execFileAsync = promisify(execFile);
+
+const PRECOMPRESSED_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.woff',
+  '.woff2',
+  '.mp3',
+  '.mp4',
+  '.m4a',
+  '.ogg',
+]);
+
+/**
+ * Writes an OCF/EPUB spec-compliant ZIP archive where:
+ * - Entry #0 is ALWAYS `mimetype` (`application/epub+zip`), STORED (method 0), with 0 extra bytes.
+ * - All remaining entries preserve exact content and UTF-8 filenames.
+ * (AdmZip sorts entries alphabetically and puts `META-INF/` before `mimetype`, which breaks EPUB readers.)
+ */
+export function writeSpecCompliantEpubZip(
+  entries: Array<{ name: string; data: Buffer }>,
+  outputPath: string
+): void {
+  const orderedEntries: Array<{
+    name: string;
+    data: Buffer;
+    forceStored: boolean;
+  }> = [
+    {
+      name: 'mimetype',
+      data: Buffer.from('application/epub+zip', 'utf8'),
+      forceStored: true,
+    },
+  ];
+
+  const seenNames = new Set<string>(['mimetype']);
+  for (const entry of entries) {
+    const normalizedName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalizedName || normalizedName.endsWith('/')) continue;
+    if (seenNames.has(normalizedName)) continue;
+    seenNames.add(normalizedName);
+    const ext = path.posix.extname(normalizedName).toLowerCase();
+    orderedEntries.push({
+      name: normalizedName,
+      data: entry.data,
+      forceStored: PRECOMPRESSED_EXTENSIONS.has(ext),
+    });
+  }
+
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const item of orderedEntries) {
+    const nameBuf = Buffer.from(item.name, 'utf8');
+    const uncompressed = item.data;
+    const crc = zlib.crc32(uncompressed) >>> 0;
+    const isMimetype = item.name === 'mimetype';
+    const flags = isMimetype ? 0 : 0x0800; // UTF-8 filename flag (keep 0 for mimetype)
+
+    let method = 0;
+    let compressed = uncompressed;
+    if (!item.forceStored && uncompressed.length > 0) {
+      const deflated = zlib.deflateRawSync(uncompressed);
+      if (deflated.length < uncompressed.length) {
+        method = 8;
+        compressed = deflated;
+      }
+    }
+
+    // Local File Header (30 bytes + filename)
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4); // version needed to extract (2.0)
+    lfh.writeUInt16LE(flags, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt16LE(0, 10); // mod time
+    lfh.writeUInt16LE(0x5421, 12); // mod date
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compressed.length, 18);
+    lfh.writeUInt32LE(uncompressed.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28); // extra field length
+
+    localParts.push(lfh, nameBuf, compressed);
+
+    // Central Directory Header (46 bytes + filename)
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4); // version made by
+    cdh.writeUInt16LE(20, 6); // version needed
+    cdh.writeUInt16LE(flags, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt16LE(0, 12); // mod time
+    cdh.writeUInt16LE(0x5421, 14); // mod date
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compressed.length, 20);
+    cdh.writeUInt32LE(uncompressed.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30); // extra len
+    cdh.writeUInt16LE(0, 32); // comment len
+    cdh.writeUInt16LE(0, 34); // disk number start
+    cdh.writeUInt16LE(0, 36); // internal attrs
+    cdh.writeUInt32LE(0, 38); // external attrs
+    cdh.writeUInt32LE(offset, 42); // relative offset of local header
+
+    centralParts.push(cdh, nameBuf);
+    offset += 30 + nameBuf.length + compressed.length;
+  }
+
+  const cdOffset = offset;
+  const cdSize = centralParts.reduce((sum, buf) => sum + buf.length, 0);
+
+  // End of Central Directory Record (22 bytes)
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(orderedEntries.length, 8);
+  eocd.writeUInt16LE(orderedEntries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  const finalBuf = Buffer.concat([...localParts, ...centralParts, eocd]);
+  fs.writeFileSync(outputPath, finalBuf);
+}
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -507,29 +637,105 @@ async function updateEpubOpfAndCover(
     if (tags.language) cleanMeta['dc:language'] = tags.language;
     if (tags.genre) cleanMeta['dc:subject'] = tags.genre;
 
-    // Preserve primary unique-identifier so EPUB validation stays valid, plus ISBN if provided
+    // Preserve primary unique-identifier matching package/@unique-identifier so EPUB validation stays valid, plus ISBN if provided
+    const uniqueIdAttr = String(pkg['@_unique-identifier'] || 'BookId');
+    pkg['@_unique-identifier'] = uniqueIdAttr;
+
     const identifiers: Array<Record<string, unknown> | string> = [];
+    const existingIds = existingMeta['dc:identifier']
+      ? Array.isArray(existingMeta['dc:identifier'])
+        ? existingMeta['dc:identifier']
+        : [existingMeta['dc:identifier']]
+      : [];
+
+    const existingPrimaryId =
+      existingIds.find(
+        (item: unknown) =>
+          typeof item === 'object' &&
+          item !== null &&
+          (item as Record<string, unknown>)['@_id'] === uniqueIdAttr
+      ) || existingIds[0];
+
     if (tags.isbn) {
+      if (existingPrimaryId) {
+        const primaryText = extractTextFromNode(existingPrimaryId);
+        if (primaryText && primaryText !== tags.isbn) {
+          identifiers.push({
+            '#text': primaryText,
+            '@_id': uniqueIdAttr,
+          });
+          identifiers.push({
+            '#text': tags.isbn,
+            '@_opf:scheme': 'ISBN',
+          });
+        } else {
+          identifiers.push({
+            '#text': tags.isbn,
+            '@_id': uniqueIdAttr,
+            '@_opf:scheme': 'ISBN',
+          });
+        }
+      } else {
+        identifiers.push({
+          '#text': tags.isbn,
+          '@_id': uniqueIdAttr,
+          '@_opf:scheme': 'ISBN',
+        });
+      }
+    } else if (existingPrimaryId) {
+      const primaryText =
+        extractTextFromNode(existingPrimaryId) ||
+        `urn:uuid:taggermon-${Date.now()}`;
       identifiers.push({
-        '#text': tags.isbn,
-        '@_id': 'BookId',
-        '@_opf:scheme': 'ISBN',
+        ...(typeof existingPrimaryId === 'object' && existingPrimaryId !== null
+          ? (existingPrimaryId as Record<string, unknown>)
+          : {}),
+        '#text': primaryText,
+        '@_id': uniqueIdAttr,
       });
-    } else if (existingMeta['dc:identifier']) {
-      const firstId = Array.isArray(existingMeta['dc:identifier'])
-        ? existingMeta['dc:identifier'][0]
-        : existingMeta['dc:identifier'];
-      identifiers.push(firstId);
     } else {
       identifiers.push({
         '#text': `urn:uuid:taggermon-${Date.now()}`,
-        '@_id': 'BookId',
+        '@_id': uniqueIdAttr,
       });
     }
     cleanMeta['dc:identifier'] =
       identifiers.length === 1 ? identifiers[0] : identifiers;
 
-    const metaList: Array<Record<string, string>> = [];
+    const metaList: Array<Record<string, unknown>> = [];
+
+    // Preserve structural EPUB 3 metadata (e.g. dcterms:modified, rendition:*) and existing cover meta when not replacing cover
+    const existingMetasRaw = existingMeta.meta
+      ? Array.isArray(existingMeta.meta)
+        ? existingMeta.meta
+        : [existingMeta.meta]
+      : [];
+    let hasDctermsModified = false;
+    let existingCoverMeta: Record<string, unknown> | null = null;
+    for (const m of existingMetasRaw) {
+      if (!m || typeof m !== 'object') continue;
+      const mObj = m as Record<string, unknown>;
+      const prop = String(mObj['@_property'] || '').trim();
+      const name = String(mObj['@_name'] || '').trim();
+      if (prop === 'dcterms:modified') {
+        hasDctermsModified = true;
+        metaList.push(mObj);
+      } else if (prop.startsWith('rendition:')) {
+        metaList.push(mObj);
+      } else if (name === 'cover' && mObj['@_content']) {
+        existingCoverMeta = mObj;
+      }
+    }
+    if (
+      String(pkg['@_version'] || '').startsWith('3') &&
+      !hasDctermsModified
+    ) {
+      metaList.push({
+        '@_property': 'dcterms:modified',
+        '#text': new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      });
+    }
+
     if (tags.series) {
       metaList.push({
         '@_name': 'calibre:series',
@@ -581,6 +787,8 @@ async function updateEpubOpfAndCover(
         '@_name': 'cover',
         '@_content': 'cover-image',
       });
+    } else if (existingCoverMeta) {
+      metaList.push(existingCoverMeta);
     }
 
     const standardBookTagKeys = new Set([
@@ -629,6 +837,8 @@ async function updateEpubOpfAndCover(
 
     pkg[metaKey] = cleanMeta;
     parsed[pkgKey] = pkg;
+    // Strip any parsed `?xml` processing instruction so XMLBuilder never emits a duplicate `<?xml ...?>`
+    delete parsed['?xml'];
 
     const newOpfXml = `<?xml version="1.0" encoding="utf-8"?>\n${xmlBuilder.build(
       parsed
@@ -636,7 +846,11 @@ async function updateEpubOpfAndCover(
     zip.updateFile(opfEntry.entryName, Buffer.from(newOpfXml, 'utf8'));
   }
 
-  const tempOut = `${destEpubPath}.tmp_${Date.now()}`;
-  zip.writeZip(tempOut);
+  const tempOut = `${destEpubPath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const allEntries = zip
+    .getEntries()
+    .filter((e) => !e.isDirectory)
+    .map((e) => ({ name: e.entryName, data: e.getData() }));
+  writeSpecCompliantEpubZip(allEntries, tempOut);
   fs.renameSync(tempOut, destEpubPath);
 }

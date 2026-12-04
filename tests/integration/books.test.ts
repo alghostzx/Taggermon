@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import path from 'path';
+import AdmZip from 'adm-zip';
 import {
   inspectBookFile,
   processBookFile,
@@ -179,5 +180,63 @@ describe('Integration: Books Media Processor (.epub, .mobi, .pdf)', () => {
       removeSourceAfterWrite: true,
     });
     expect(fs.existsSync(destPdf)).toBe(true);
+  });
+
+  it('produces OCF-compliant EPUBs (uncompressed mimetype at index 0, single XML declaration, valid unique-identifier) across repeated saves', async () => {
+    const srcEpub = ws.copyFixture(
+      'books/sample_book.epub',
+      path.join(ws.downloadsDir, 'valid_epub/book.epub')
+    );
+    const destEpub = path.join(
+      ws.libraryDirs.books,
+      'Isaac Asimov/Fundação.epub'
+    );
+
+    // Process twice in a row (simulating initial import + later in-place re-edit)
+    await processBookFile({
+      sourcePath: srcEpub,
+      destinationPath: destEpub,
+      tags: {
+        author: 'Isaac Asimov',
+        title: 'Fundação',
+        year: '1951',
+        language: 'pt-BR',
+        isbn: '9788576570660',
+      },
+      removeSourceAfterWrite: false,
+    });
+
+    await processBookFile({
+      sourcePath: destEpub,
+      destinationPath: destEpub,
+      tags: {
+        author: 'Isaac Asimov',
+        title: 'Fundação (Edição Revisada)',
+        year: '1951',
+        language: 'pt-BR',
+        isbn: '9788576570660',
+      },
+      removeSourceAfterWrite: false,
+    });
+
+    // 1. Raw binary check: bytes 30..58 must literally be `mimetypeapplication/epub+zip`
+    const rawHeader = fs.readFileSync(destEpub).subarray(30, 58).toString('utf8');
+    expect(rawHeader).toBe('mimetypeapplication/epub+zip');
+
+    // 2. ZIP structure check: entry 0 must be `mimetype` with method 0 (STORED)
+    const zip = new AdmZip(destEpub);
+    const entries = zip.getEntries();
+    expect(entries[0].entryName).toBe('mimetype');
+    expect(entries[0].header.method).toBe(0);
+    expect(entries[0].getData().toString('utf8')).toBe('application/epub+zip');
+
+    // 3. OPF XML validity: exactly ONE `<?xml ...?>` declaration and matching unique-identifier
+    const opfEntry = entries.find((e) => e.entryName.endsWith('.opf'));
+    expect(opfEntry).toBeDefined();
+    const opfXml = opfEntry!.getData().toString('utf8');
+    expect((opfXml.match(/<\?xml\b/g) || []).length).toBe(1);
+    const uniqueIdMatch = opfXml.match(/unique-identifier="([^"]+)"/);
+    expect(uniqueIdMatch).not.toBeNull();
+    expect(opfXml).toContain(`id="${uniqueIdMatch![1]}"`);
   });
 });
