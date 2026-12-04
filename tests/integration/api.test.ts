@@ -398,4 +398,50 @@ describe('Integration: Fastify REST API, COV Proxy, Scanner & Security', () => {
       'Berserk/Vol. 01/Berserk - Cap. 001.cbz'
     );
   });
+
+  it('blocks /api/process-cluster with HTTP 400 when two files resolve to the same destination path without modifying any file', async () => {
+    const clusterDir = path.join(ws.downloadsDir, 'BerserkDuplicate');
+    const src1 = ws.copyFixture(
+      'comics/sample.cbz',
+      path.join(clusterDir, 'cap_a.cbz')
+    );
+    const src2 = ws.copyFixture(
+      'comics/sample.cbz',
+      path.join(clusterDir, 'cap_b.cbz')
+    );
+
+    const procRes = await app.inject({
+      method: 'POST',
+      url: '/api/process-cluster',
+      payload: {
+        sourceRoot: 'downloads',
+        clusterRelativePath: 'BerserkDuplicate',
+        targetMediaType: 'manga',
+        pathTemplate: '{series}',
+        filenameTemplate: '{series} - Cap. {number:03}.{ext}',
+        deleteIgnoredExtrasAndCleanupSource: true,
+        files: [
+          {
+            relativePath: 'cap_a.cbz',
+            tags: { series: 'Berserk', number: '1' },
+          },
+          {
+            relativePath: 'cap_b.cbz',
+            tags: { series: 'Berserk', number: '1' },
+          },
+        ],
+      },
+    });
+
+    expect(procRes.statusCode).toBe(400);
+    expect(procRes.json().error).toMatch(/duplicados/i);
+    // Neither source file was deleted and nothing was written to destination library
+    expect(fs.existsSync(src1)).toBe(true);
+    expect(fs.existsSync(src2)).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(ws.libraryDirs.manga, 'Berserk/Berserk - Cap. 001.cbz')
+      )
+    ).toBe(false);
+  });
 });

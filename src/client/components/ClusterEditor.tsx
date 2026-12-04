@@ -381,6 +381,39 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
     scan.mediaFiles,
   ]);
 
+  // Detect duplicate destination paths in real time so the user cannot accidentally overwrite files
+  const duplicateDestinationInfo = useMemo(() => {
+    const destToSources = new Map<string, { displayDest: string; sources: string[] }>();
+    for (const file of scan.mediaFiles) {
+      const rawDest = destPreviews[file.relativePath];
+      if (!rawDest || rawDest === '...') continue;
+      const key = rawDest.trim().toLowerCase();
+      const existing = destToSources.get(key);
+      if (existing) {
+        existing.sources.push(file.relativePath);
+      } else {
+        destToSources.set(key, {
+          displayDest: rawDest.trim(),
+          sources: [file.relativePath],
+        });
+      }
+    }
+    const duplicateFilePaths = new Set<string>();
+    const duplicateDestList: Array<{ dest: string; count: number }> = [];
+    for (const entry of destToSources.values()) {
+      if (entry.sources.length > 1) {
+        duplicateDestList.push({
+          dest: entry.displayDest,
+          count: entry.sources.length,
+        });
+        for (const src of entry.sources) {
+          duplicateFilePaths.add(src);
+        }
+      }
+    }
+    return { duplicateFilePaths, duplicateDestList };
+  }, [destPreviews, scan.mediaFiles]);
+
   const handleClusterTagChange = (key: string, value: string) => {
     setClusterTags((prev) => ({ ...prev, [key]: value }));
     setInferredClusterKeys((prev) => {
@@ -645,6 +678,13 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
   };
 
   const handleExecuteProcess = async () => {
+    if (duplicateDestinationInfo.duplicateDestList.length > 0) {
+      setProcessError(
+        `Operação bloqueada: existem ${duplicateDestinationInfo.duplicateDestList.length} nome(s) de destino duplicado(s). Diferencie as tags dos arquivos antes de salvar.`
+      );
+      return;
+    }
+
     setProcessing(true);
     setProcessError(null);
     setProcessSuccessMsg(null);
@@ -1117,16 +1157,40 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
 
                       <td className="py-3 px-4 font-mono">
                         <div className="flex items-start gap-2">
-                          <ArrowRight className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-1" />
+                          <ArrowRight
+                            className={`w-3.5 h-3.5 shrink-0 mt-1 ${
+                              duplicateDestinationInfo.duplicateFilePaths.has(
+                                file.relativePath
+                              )
+                                ? 'text-rose-400'
+                                : 'text-slate-500'
+                            }`}
+                          />
                           <div className="min-w-0 flex-1 space-y-0.5 break-words [overflow-wrap:anywhere]">
                             {previewFolder && (
                               <div className="text-[11px] text-slate-400 leading-snug">
                                 {meta.defaultMountPath}/{previewFolder}/
                               </div>
                             )}
-                            <div className="text-emerald-400 font-medium leading-snug">
+                            <div
+                              className={`font-medium leading-snug ${
+                                duplicateDestinationInfo.duplicateFilePaths.has(
+                                  file.relativePath
+                                )
+                                  ? 'text-rose-400'
+                                  : 'text-emerald-400'
+                              }`}
+                            >
                               {previewFile}
                             </div>
+                            {duplicateDestinationInfo.duplicateFilePaths.has(
+                              file.relativePath
+                            ) && (
+                              <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                                <AlertTriangle className="w-3 h-3" />
+                                Nome duplicado
+                              </span>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -1261,17 +1325,49 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
 
                   {/* Compact Destination Preview Footer */}
                   <div className="pt-2 border-t border-slate-800/70 font-mono text-xs">
-                    <div className="flex items-start gap-2 bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-2">
-                      <ArrowRight className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                    <div
+                      className={`flex items-start gap-2 rounded-lg px-2.5 py-2 border ${
+                        duplicateDestinationInfo.duplicateFilePaths.has(
+                          file.relativePath
+                        )
+                          ? 'bg-rose-950/30 border-rose-500/40'
+                          : 'bg-slate-950/70 border-slate-800/80'
+                      }`}
+                    >
+                      <ArrowRight
+                        className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                          duplicateDestinationInfo.duplicateFilePaths.has(
+                            file.relativePath
+                          )
+                            ? 'text-rose-400'
+                            : 'text-slate-500'
+                        }`}
+                      />
                       <div className="min-w-0 flex-1 space-y-0.5 break-words [overflow-wrap:anywhere]">
                         {previewFolder && (
                           <div className="text-[11px] text-slate-400 leading-snug">
                             {meta.defaultMountPath}/{previewFolder}/
                           </div>
                         )}
-                        <div className="text-emerald-400 font-medium leading-snug">
+                        <div
+                          className={`font-medium leading-snug ${
+                            duplicateDestinationInfo.duplicateFilePaths.has(
+                              file.relativePath
+                            )
+                              ? 'text-rose-400'
+                              : 'text-emerald-400'
+                          }`}
+                        >
                           {previewFile}
                         </div>
+                        {duplicateDestinationInfo.duplicateFilePaths.has(
+                          file.relativePath
+                        ) && (
+                          <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                            <AlertTriangle className="w-3 h-3" />
+                            Nome duplicado
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1763,16 +1859,27 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
 
       {/* Action Footer */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
+        <div className="space-y-1.5 min-w-0 flex-1">
+          {duplicateDestinationInfo.duplicateDestList.length > 0 && (
+            <div className="flex items-start gap-2 text-xs text-rose-400 break-words [overflow-wrap:anywhere]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>Nomes de destino duplicados detectados</strong> (
+                {duplicateDestinationInfo.duplicateDestList.length} conflito(s)):
+                diferencie as tags dos arquivos destacados em vermelho antes de
+                processar para evitar sobrescrita.
+              </span>
+            </div>
+          )}
           {processError && (
-            <div className="flex items-center gap-2 text-xs text-rose-400">
-              <AlertTriangle className="w-4 h-4" />
+            <div className="flex items-start gap-2 text-xs text-rose-400 break-words [overflow-wrap:anywhere]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{processError}</span>
             </div>
           )}
           {processSuccessMsg && (
             <div className="flex items-center gap-2 text-xs text-emerald-400">
-              <CheckCircle2 className="w-4 h-4" />
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{processSuccessMsg}</span>
             </div>
           )}
@@ -1781,8 +1888,12 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
         <button
           type="button"
           onClick={handleExecuteProcess}
-          disabled={processing || scan.mediaFiles.length === 0}
-          className="flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold text-sm shadow-lg shadow-emerald-600/25 transition"
+          disabled={
+            processing ||
+            scan.mediaFiles.length === 0 ||
+            duplicateDestinationInfo.duplicateDestList.length > 0
+          }
+          className="flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-sm shadow-lg shadow-emerald-600/25 transition"
         >
           {processing ? (
             <Loader2 className="w-4 h-4 animate-spin" />

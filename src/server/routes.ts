@@ -49,9 +49,18 @@ import {
   processBookFile,
 } from './processors/bookProcessor.js';
 import {
+  formatSubtitleDestinationPath,
   processVideoAndSubtitles,
   VIDEO_EXTENSIONS,
 } from './processors/videoProcessor.js';
+
+export class DuplicateDestinationError extends Error {
+  statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'DuplicateDestinationError';
+  }
+}
 
 export interface ProcessClusterPayload {
   sourceRoot: 'downloads' | MediaType;
@@ -133,6 +142,113 @@ export async function executeProcessCluster(
   const pathTemplate = payload.pathTemplate || savedTemplate.pathTemplate;
   const filenameTemplate =
     payload.filenameTemplate || savedTemplate.filenameTemplate;
+
+  // Pre-flight check: ensure no two files (media, subtitles, or moved extras) resolve to the same destination path
+  const plannedDestinations = new Map<
+    string,
+    { displayDest: string; sources: string[] }
+  >();
+  const registerPlannedDest = (destFull: string, sourceLabel: string) => {
+    const key = path.resolve(destFull).toLowerCase();
+    const displayDest = path
+      .relative(destLibraryRoot, destFull)
+      .replace(/\\/g, '/');
+    const existing = plannedDestinations.get(key);
+    if (existing) {
+      existing.sources.push(sourceLabel);
+    } else {
+      plannedDestinations.set(key, { displayDest, sources: [sourceLabel] });
+    }
+  };
+
+  const plannedPrimaryDirs = new Set<string>();
+  for (const fileItem of files) {
+    const sourceFileFull = resolveSafePath(
+      clusterFullPath,
+      fileItem.relativePath
+    );
+    if (!fs.existsSync(sourceFileFull)) continue;
+
+    let targetExt = path
+      .extname(sourceFileFull)
+      .toLowerCase()
+      .replace(/^\./, '');
+
+    if (
+      (targetMediaType === 'comics' || targetMediaType === 'manga') &&
+      (targetExt === 'cbr' || targetExt === 'epub')
+    ) {
+      targetExt = 'cbz';
+    } else if (
+      targetMediaType === 'books' &&
+      convertMobiToEpub &&
+      (targetExt === 'mobi' || targetExt === 'azw3')
+    ) {
+      targetExt = 'epub';
+    }
+
+    const formatted = formatDestinationRelativePath(
+      pathTemplate,
+      filenameTemplate,
+      fileItem.tags,
+      targetExt
+    );
+    const destFileFull = resolveSafePath(
+      destLibraryRoot,
+      formatted.fullRelativePath
+    );
+    plannedPrimaryDirs.add(path.dirname(destFileFull));
+    registerPlannedDest(destFileFull, fileItem.relativePath);
+
+    if (targetMediaType === 'movies' || targetMediaType === 'series') {
+      const matchedSubs = subtitles.filter(
+        (s) => s.matchedVideoRelativePath === fileItem.relativePath
+      );
+      for (const s of matchedSubs) {
+        const subSourceFull = resolveSafePath(clusterFullPath, s.relativePath);
+        if (!fs.existsSync(subSourceFull)) continue;
+        const subDestFull = formatSubtitleDestinationPath(destFileFull, {
+          ext: path.extname(s.relativePath).replace(/^\./, ''),
+          languageCode: s.languageCode,
+          isForced: s.isForced,
+          isSdh: s.isSdh,
+        });
+        registerPlannedDest(subDestFull, s.relativePath);
+      }
+    }
+  }
+
+  const plannedPrimaryDir =
+    Array.from(plannedPrimaryDirs)[0] || destLibraryRoot;
+  for (const extra of extraFiles) {
+    if (extra.action !== 'move') continue;
+    const sourceExtraFull = resolveSafePath(
+      clusterFullPath,
+      extra.relativePath
+    );
+    if (!fs.existsSync(sourceExtraFull)) continue;
+    const targetExtraFull = path.join(
+      plannedPrimaryDir,
+      path.basename(extra.relativePath)
+    );
+    registerPlannedDest(targetExtraFull, extra.relativePath);
+  }
+
+  const duplicateConflicts = Array.from(plannedDestinations.values()).filter(
+    (entry) => entry.sources.length > 1
+  );
+  if (duplicateConflicts.length > 0) {
+    const summary = duplicateConflicts
+      .slice(0, 5)
+      .map(
+        (c) =>
+          `"${c.displayDest}" (${c.sources.length} arquivos: ${c.sources.slice(0, 3).join(', ')}${c.sources.length > 3 ? '...' : ''})`
+      )
+      .join('; ');
+    throw new DuplicateDestinationError(
+      `Operação bloqueada: existem nomes de destino duplicados nesta operação (${duplicateConflicts.length} conflito(s)). Nenhum arquivo foi modificado. Diferencie as tags antes de salvar. Conflitos: ${summary}`
+    );
+  }
 
   // Prepare cover file in temporary location if selected via COV URL, base64 upload, or extra file
   let tempCoverFilePath: string | null = null;
@@ -757,8 +873,10 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         dataUrl: `data:${mime};base64,${buffer.toString('base64')}`,
       };
     } catch (err) {
+      const statusCode =
+        err instanceof DuplicateDestinationError ? err.statusCode : 500;
       return reply
-        .status(500)
+        .status(statusCode)
         .send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
@@ -804,8 +922,10 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       const result = await executeProcessCluster(req.body);
       return result;
     } catch (err) {
+      const statusCode =
+        err instanceof DuplicateDestinationError ? err.statusCode : 500;
       return reply
-        .status(500)
+        .status(statusCode)
         .send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
