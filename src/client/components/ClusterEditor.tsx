@@ -729,9 +729,39 @@ export const ClusterEditor: React.FC<ClusterEditorProps> = ({
         }),
       });
 
-      const result = await resp.json();
+      const rawBody = await resp.text();
+      let result: {
+        error?: string;
+        processedFiles?: Array<{
+          sourceRelativePath: string;
+          destinationRelativePath: string;
+        }>;
+        folderCoverSavedAs?: string;
+      } | null = null;
+      try {
+        result = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        result = null;
+      }
+
       if (!resp.ok) {
-        throw new Error(result.error || 'Erro ao processar arquivos');
+        if (result?.error) {
+          throw new Error(result.error);
+        }
+        if (resp.status === 504 || resp.status === 524) {
+          throw new Error(
+            `O proxy/servidor excedeu o tempo limite (HTTP ${resp.status}), mas o processamento pode ainda estar concluindo em segundo plano. Aguarde alguns instantes e recarregue a pasta antes de tentar novamente.`
+          );
+        }
+        throw new Error(
+          `Erro HTTP ${resp.status} ao comunicar com o servidor (resposta não-JSON).`
+        );
+      }
+
+      if (!result || !Array.isArray(result.processedFiles)) {
+        throw new Error(
+          'Resposta inesperada do servidor ao processar arquivos.'
+        );
       }
 
       setProcessSuccessMsg(

@@ -697,6 +697,139 @@ function walkAllFiles(dir: string): string[] {
 }
 
 /**
+ * Fast ZIP Central Directory scanner that counts image pages and locates any existing
+ * `ComicInfo.xml` entries without reading image payloads into memory.
+ */
+function inspectZipEntriesFast(
+  zipPath: string
+): { pageCount: number; comicInfoEntries: string[] } | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(zipPath, 'r');
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize < 22) return null;
+
+    const tailSize = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.alloc(tailSize);
+    fs.readSync(fd, tailBuf, 0, tailSize, fileSize - tailSize);
+
+    let eocdPos = -1;
+    for (let i = tailSize - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos === -1) return null;
+
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+    if (
+      cdOffset === 0xffffffff ||
+      cdSize === 0xffffffff ||
+      cdOffset + cdSize > fileSize
+    ) {
+      return null;
+    }
+
+    const cdBuf = Buffer.alloc(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+
+    let ptr = 0;
+    let pageCount = 0;
+    const comicInfoEntries: string[] = [];
+
+    while (ptr + 46 <= cdSize) {
+      if (cdBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+      const fileNameLen = cdBuf.readUInt16LE(ptr + 28);
+      const extraLen = cdBuf.readUInt16LE(ptr + 30);
+      const commentLen = cdBuf.readUInt16LE(ptr + 32);
+
+      const entryName = cdBuf.toString(
+        'utf8',
+        ptr + 46,
+        ptr + 46 + fileNameLen
+      );
+      if (!entryName.endsWith('/')) {
+        if (path.basename(entryName).toLowerCase() === 'comicinfo.xml') {
+          comicInfoEntries.push(entryName);
+        } else if (
+          IMAGE_EXTENSIONS.has(path.extname(entryName).toLowerCase())
+        ) {
+          pageCount++;
+        }
+      }
+
+      ptr += 46 + fileNameLen + extraLen + commentLen;
+    }
+
+    return { pageCount, comicInfoEntries };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Updates `ComicInfo.xml` at the root of an existing `.cbz` archive using native `7z`
+ * without decompressing/recompressing image pages or blocking the Node.js event loop.
+ */
+async function updateCbzComicInfoFastWith7z(
+  sourcePath: string,
+  tempOutPath: string,
+  comicInfoXml: string,
+  existingComicInfoEntries: string[]
+): Promise<boolean> {
+  const tempXmlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taggermon-xml-'));
+  try {
+    await fs.promises.copyFile(sourcePath, tempOutPath);
+
+    // Remove any non-root or differently-cased ComicInfo.xml entries so only root `ComicInfo.xml` exists
+    const staleEntries = existingComicInfoEntries.filter(
+      (entry) => entry !== 'ComicInfo.xml'
+    );
+    if (staleEntries.length > 0) {
+      await execFileAsync('7z', [
+        'd',
+        '-tzip',
+        '-y',
+        '-bso0',
+        '-bsp0',
+        tempOutPath,
+        ...staleEntries,
+      ]);
+    }
+
+    fs.writeFileSync(path.join(tempXmlDir, 'ComicInfo.xml'), comicInfoXml, 'utf8');
+    await execFileAsync(
+      '7z',
+      ['a', '-tzip', '-y', '-bso0', '-bsp0', tempOutPath, 'ComicInfo.xml'],
+      { cwd: tempXmlDir }
+    );
+    return true;
+  } catch {
+    if (fs.existsSync(tempOutPath)) {
+      try {
+        fs.unlinkSync(tempOutPath);
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  } finally {
+    fs.rmSync(tempXmlDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Processes a Manga or Comic file:
  * - If `.pdf`: dispenses internal tags and strictly moves/copies to destinationPath.
  * - If `.epub`: extracts images in reading order (`<spine>`), renames sequentially (`0001.jpg`, `0002.jpg`...) and writes `ComicInfo.xml` at root of new `.cbz`.
@@ -736,6 +869,36 @@ export async function processComicOrMangaFile(options: {
   // All non-PDF comic/manga formats (.cbz, .cbr, .epub) output as .cbz
   const finalCbzDest = destinationPath.replace(/\.(cbr|epub)$/i, '.cbz');
   fs.mkdirSync(path.dirname(finalCbzDest), { recursive: true });
+  const tempOut = `${finalCbzDest}.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+
+  // Fast native path for existing .cbz archives: update ComicInfo.xml via 7z without recompressing images
+  if (sourceExt === '.cbz') {
+    const fastEntries = inspectZipEntriesFast(sourcePath);
+    if (fastEntries) {
+      const comicInfoXml = buildComicInfoXml(
+        tags,
+        preservedExtraTags,
+        fastEntries.pageCount
+      );
+      const updatedVia7z = await updateCbzComicInfoFastWith7z(
+        sourcePath,
+        tempOut,
+        comicInfoXml,
+        fastEntries.comicInfoEntries
+      );
+      if (updatedVia7z) {
+        fs.renameSync(tempOut, finalCbzDest);
+        if (
+          removeSourceAfterWrite &&
+          path.resolve(sourcePath) !== path.resolve(finalCbzDest) &&
+          fs.existsSync(sourcePath)
+        ) {
+          fs.unlinkSync(sourcePath);
+        }
+        return finalCbzDest;
+      }
+    }
+  }
 
   const outZip = new AdmZip();
   let pageCount = 0;
@@ -766,7 +929,7 @@ export async function processComicOrMangaFile(options: {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   } else {
-    // Source is already .cbz
+    // Fallback for .cbz when 7z is unavailable or ZIP64 header is present
     const inZip = new AdmZip(sourcePath);
     for (const entry of inZip.getEntries()) {
       if (entry.isDirectory) continue;
@@ -783,7 +946,6 @@ export async function processComicOrMangaFile(options: {
   const comicInfoXml = buildComicInfoXml(tags, preservedExtraTags, pageCount);
   outZip.addFile('ComicInfo.xml', Buffer.from(comicInfoXml, 'utf8'));
 
-  const tempOut = `${finalCbzDest}.tmp_${Date.now()}`;
   outZip.writeZip(tempOut);
   fs.renameSync(tempOut, finalCbzDest);
 
