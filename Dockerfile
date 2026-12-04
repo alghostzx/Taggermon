@@ -29,11 +29,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     calibre-bin \
     ca-certificates \
     curl \
+    gosu \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 ENV NODE_ENV=production \
+    PUID=1000 \
+    PGID=1000 \
+    UMASK=002 \
     PORT=3000 \
     HOST=0.0.0.0 \
     CONFIG_DIR=/config \
@@ -49,6 +53,8 @@ ENV NODE_ENV=production \
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 RUN mkdir -p \
     /config \
@@ -59,7 +65,8 @@ RUN mkdir -p \
     /library/comics \
     /library/manga \
     /library/movies \
-    /library/series
+    /library/series \
+    && chown -R 1000:1000 /app /config /downloads /library /home/node
 
 VOLUME [ \
   "/config", \
@@ -78,4 +85,5 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -f http://localhost:3000/api/config || exit 1
 
+ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["node", "dist/server/index.js"]

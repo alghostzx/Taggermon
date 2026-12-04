@@ -144,6 +144,9 @@ services:
     ports:
       - "3000:3000"
     environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=002
       - PORT=3000
       - HOST=0.0.0.0
       - CONFIG_DIR=/config
