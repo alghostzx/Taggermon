@@ -6,8 +6,21 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import zlib from 'zlib';
+import { moveFileFast, moveFileSyncFast } from '../fsUtils.js';
 
 const execFileAsync = promisify(execFile);
+
+let cached7zAvailable: boolean | null = null;
+async function check7zAvailable(): Promise<boolean> {
+  if (cached7zAvailable !== null) return cached7zAvailable;
+  try {
+    await execFileAsync('7z', ['--help']);
+    cached7zAvailable = true;
+  } catch {
+    cached7zAvailable = false;
+  }
+  return cached7zAvailable;
+}
 
 /**
  * Fast ZIP Central Directory reader that extracts ONLY a single XML/text entry (e.g. `ComicInfo.xml`)
@@ -779,19 +792,17 @@ function inspectZipEntriesFast(
 }
 
 /**
- * Updates `ComicInfo.xml` at the root of an existing `.cbz` archive using native `7z`
+ * Updates `ComicInfo.xml` at the root of an existing `.cbz` archive in-place using native `7z`
  * without decompressing/recompressing image pages or blocking the Node.js event loop.
+ * Note: `7z` atomically writes to an internal temporary archive and replaces `targetCbzPath` on success.
  */
-async function updateCbzComicInfoFastWith7z(
-  sourcePath: string,
-  tempOutPath: string,
+async function updateCbzComicInfoInPlaceWith7z(
+  targetCbzPath: string,
   comicInfoXml: string,
   existingComicInfoEntries: string[]
 ): Promise<boolean> {
   const tempXmlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taggermon-xml-'));
   try {
-    await fs.promises.copyFile(sourcePath, tempOutPath);
-
     // Remove any non-root or differently-cased ComicInfo.xml entries so only root `ComicInfo.xml` exists
     const staleEntries = existingComicInfoEntries.filter(
       (entry) => entry !== 'ComicInfo.xml'
@@ -803,7 +814,7 @@ async function updateCbzComicInfoFastWith7z(
         '-y',
         '-bso0',
         '-bsp0',
-        tempOutPath,
+        targetCbzPath,
         ...staleEntries,
       ]);
     }
@@ -811,18 +822,11 @@ async function updateCbzComicInfoFastWith7z(
     fs.writeFileSync(path.join(tempXmlDir, 'ComicInfo.xml'), comicInfoXml, 'utf8');
     await execFileAsync(
       '7z',
-      ['a', '-tzip', '-y', '-bso0', '-bsp0', tempOutPath, 'ComicInfo.xml'],
+      ['a', '-tzip', '-y', '-bso0', '-bsp0', targetCbzPath, 'ComicInfo.xml'],
       { cwd: tempXmlDir }
     );
     return true;
   } catch {
-    if (fs.existsSync(tempOutPath)) {
-      try {
-        fs.unlinkSync(tempOutPath);
-      } catch {
-        // ignore
-      }
-    }
     return false;
   } finally {
     fs.rmSync(tempXmlDir, { recursive: true, force: true });
@@ -843,8 +847,10 @@ export async function processComicOrMangaFile(options: {
   preservedExtraTags?: Record<string, string>;
   removeSourceAfterWrite?: boolean;
 }): Promise<string> {
-  const {
+  let {
     sourcePath,
+  } = options;
+  const {
     destinationPath,
     tags,
     preservedExtraTags = {},
@@ -858,9 +864,10 @@ export async function processComicOrMangaFile(options: {
     const finalPdfDest = destinationPath.replace(/\.(cbz|cbr|epub)$/i, '.pdf');
     fs.mkdirSync(path.dirname(finalPdfDest), { recursive: true });
     if (path.resolve(sourcePath) !== path.resolve(finalPdfDest)) {
-      fs.copyFileSync(sourcePath, finalPdfDest);
       if (removeSourceAfterWrite) {
-        fs.unlinkSync(sourcePath);
+        moveFileSyncFast(sourcePath, finalPdfDest);
+      } else {
+        fs.copyFileSync(sourcePath, finalPdfDest);
       }
     }
     return finalPdfDest;
@@ -871,7 +878,9 @@ export async function processComicOrMangaFile(options: {
   fs.mkdirSync(path.dirname(finalCbzDest), { recursive: true });
   const tempOut = `${finalCbzDest}.tmp_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
-  // Fast native path for existing .cbz archives: update ComicInfo.xml via 7z without recompressing images
+  // Fast path for existing .cbz archives:
+  // 1) If root ComicInfo.xml is already identical, just instant-move (rename) with zero disk rewrite.
+  // 2) Otherwise, move first (instant rename on same disk) and update ComicInfo.xml via native 7z without double-copying.
   if (sourceExt === '.cbz') {
     const fastEntries = inspectZipEntriesFast(sourcePath);
     if (fastEntries) {
@@ -880,22 +889,63 @@ export async function processComicOrMangaFile(options: {
         preservedExtraTags,
         fastEntries.pageCount
       );
-      const updatedVia7z = await updateCbzComicInfoFastWith7z(
-        sourcePath,
-        tempOut,
-        comicInfoXml,
-        fastEntries.comicInfoEntries
-      );
-      if (updatedVia7z) {
-        fs.renameSync(tempOut, finalCbzDest);
-        if (
-          removeSourceAfterWrite &&
-          path.resolve(sourcePath) !== path.resolve(finalCbzDest) &&
-          fs.existsSync(sourcePath)
-        ) {
-          fs.unlinkSync(sourcePath);
+
+      // Check if root ComicInfo.xml is already byte-for-byte identical (no rewrite needed at all!)
+      if (
+        fastEntries.comicInfoEntries.length === 1 &&
+        fastEntries.comicInfoEntries[0] === 'ComicInfo.xml'
+      ) {
+        const existingXmlBuf = readSingleFileFromZipFast(
+          sourcePath,
+          (name) => name === 'ComicInfo.xml'
+        );
+        if (existingXmlBuf && existingXmlBuf.toString('utf8').trim() === comicInfoXml.trim()) {
+          if (path.resolve(sourcePath) !== path.resolve(finalCbzDest)) {
+            if (removeSourceAfterWrite) {
+              await moveFileFast(sourcePath, finalCbzDest);
+            } else {
+              await fs.promises.copyFile(sourcePath, finalCbzDest);
+            }
+          }
+          return finalCbzDest;
         }
-        return finalCbzDest;
+      }
+
+      if (await check7zAvailable()) {
+        if (removeSourceAfterWrite) {
+          // Move first (instant rename on same filesystem), then let 7z update atomically in a single pass
+          if (path.resolve(sourcePath) !== path.resolve(finalCbzDest)) {
+            await moveFileFast(sourcePath, finalCbzDest);
+          }
+          const updated = await updateCbzComicInfoInPlaceWith7z(
+            finalCbzDest,
+            comicInfoXml,
+            fastEntries.comicInfoEntries
+          );
+          if (updated) {
+            return finalCbzDest;
+          }
+          // If 7z unexpectedly failed, fall through to AdmZip using finalCbzDest as source
+          sourcePath = finalCbzDest;
+        } else {
+          await fs.promises.copyFile(sourcePath, tempOut);
+          const updated = await updateCbzComicInfoInPlaceWith7z(
+            tempOut,
+            comicInfoXml,
+            fastEntries.comicInfoEntries
+          );
+          if (updated) {
+            fs.renameSync(tempOut, finalCbzDest);
+            return finalCbzDest;
+          }
+          if (fs.existsSync(tempOut)) {
+            try {
+              fs.unlinkSync(tempOut);
+            } catch {
+              // ignore
+            }
+          }
+        }
       }
     }
   }

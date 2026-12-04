@@ -3,6 +3,7 @@ import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
 import { SubtitleItem } from '../../shared/types.js';
+import { moveFileSyncFast } from '../fsUtils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -286,17 +287,24 @@ export async function processVideoAndSubtitles(options: {
 
   if (!stripContainerTags) {
     if (!isSamePath) {
-      fs.copyFileSync(sourceVideoPath, destinationVideoPath);
-      if (removeSourceAfterWrite && fs.existsSync(sourceVideoPath)) {
-        fs.unlinkSync(sourceVideoPath);
+      if (removeSourceAfterWrite) {
+        moveFileSyncFast(sourceVideoPath, destinationVideoPath);
+      } else {
+        fs.copyFileSync(sourceVideoPath, destinationVideoPath);
       }
     }
   } else {
-    // If MKV, we can copy/move and run mkvpropedit in-place or fallback to ffmpeg
+    // If MKV, move/copy and run mkvpropedit in-place (instant header edit) or fallback to ffmpeg
     let strippedWithMkvpropedit = false;
+    let movedToDestBeforeStrip = false;
     if (ext === '.mkv') {
       if (!isSamePath) {
-        fs.copyFileSync(sourceVideoPath, destinationVideoPath);
+        if (removeSourceAfterWrite) {
+          moveFileSyncFast(sourceVideoPath, destinationVideoPath);
+          movedToDestBeforeStrip = true;
+        } else {
+          fs.copyFileSync(sourceVideoPath, destinationVideoPath);
+        }
       }
       try {
         await execFileAsync('mkvpropedit', [
@@ -307,19 +315,15 @@ export async function processVideoAndSubtitles(options: {
           'title',
         ]);
         strippedWithMkvpropedit = true;
-        if (
-          removeSourceAfterWrite &&
-          !isSamePath &&
-          fs.existsSync(sourceVideoPath)
-        ) {
-          fs.unlinkSync(sourceVideoPath);
-        }
       } catch {
         // Fallback to ffmpeg below if mkvpropedit fails
       }
     }
 
     if (!strippedWithMkvpropedit) {
+      const ffmpegInput = movedToDestBeforeStrip
+        ? destinationVideoPath
+        : sourceVideoPath;
       const tempVideo = `${destinationVideoPath}.tmp_${Date.now()}${ext}`;
       try {
         await execFileAsync('ffmpeg', [
@@ -327,7 +331,7 @@ export async function processVideoAndSubtitles(options: {
           '-v',
           'error',
           '-i',
-          sourceVideoPath,
+          ffmpegInput,
           '-map',
           '0',
           '-c',
@@ -340,6 +344,7 @@ export async function processVideoAndSubtitles(options: {
         if (
           removeSourceAfterWrite &&
           !isSamePath &&
+          !movedToDestBeforeStrip &&
           fs.existsSync(sourceVideoPath)
         ) {
           fs.unlinkSync(sourceVideoPath);
@@ -352,11 +357,12 @@ export async function processVideoAndSubtitles(options: {
             // ignore
           }
         }
-        // Fallback: direct copy if container isn't supported by ffmpeg remux
-        if (!isSamePath) {
-          fs.copyFileSync(sourceVideoPath, destinationVideoPath);
-          if (removeSourceAfterWrite && fs.existsSync(sourceVideoPath)) {
-            fs.unlinkSync(sourceVideoPath);
+        // Fallback: direct move/copy if container isn't supported by ffmpeg remux
+        if (!isSamePath && !movedToDestBeforeStrip) {
+          if (removeSourceAfterWrite) {
+            moveFileSyncFast(sourceVideoPath, destinationVideoPath);
+          } else {
+            fs.copyFileSync(sourceVideoPath, destinationVideoPath);
           }
         }
       }
@@ -369,9 +375,10 @@ export async function processVideoAndSubtitles(options: {
     const subDest = formatSubtitleDestinationPath(destinationVideoPath, sub);
     fs.mkdirSync(path.dirname(subDest), { recursive: true });
     if (path.resolve(sub.sourceSubtitlePath) !== path.resolve(subDest)) {
-      fs.copyFileSync(sub.sourceSubtitlePath, subDest);
-      if (removeSourceAfterWrite && fs.existsSync(sub.sourceSubtitlePath)) {
-        fs.unlinkSync(sub.sourceSubtitlePath);
+      if (removeSourceAfterWrite) {
+        moveFileSyncFast(sub.sourceSubtitlePath, subDest);
+      } else {
+        fs.copyFileSync(sub.sourceSubtitlePath, subDest);
       }
     }
     subtitleOutputPaths.push(subDest);

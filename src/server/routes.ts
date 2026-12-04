@@ -13,6 +13,7 @@ import {
   TemplateSuggestion,
 } from '../shared/types.js';
 import { getAllMountPaths, getLibraryDir } from './config.js';
+import { moveFileSyncFast } from './fsUtils.js';
 import {
   getAllTemplates,
   getTemplateByMediaType,
@@ -470,11 +471,7 @@ export async function executeProcessCluster(
           primaryDestDir,
           path.basename(extra.relativePath)
         );
-        fs.mkdirSync(path.dirname(targetExtraFull), { recursive: true });
-        if (path.resolve(sourceExtraFull) !== path.resolve(targetExtraFull)) {
-          fs.copyFileSync(sourceExtraFull, targetExtraFull);
-          fs.unlinkSync(sourceExtraFull);
-        }
+        moveFileSyncFast(sourceExtraFull, targetExtraFull);
         protectedDestinationPaths.add(path.resolve(targetExtraFull));
         movedExtras.push(
           path.relative(destLibraryRoot, targetExtraFull).replace(/\\/g, '/')

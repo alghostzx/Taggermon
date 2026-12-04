@@ -4,6 +4,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
+import { moveFileSyncFast } from '../fsUtils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -376,9 +377,10 @@ export async function processBookFile(options: {
     const finalPdfDest = destinationPath.replace(/\.(epub|mobi|azw3)$/i, '.pdf');
     fs.mkdirSync(path.dirname(finalPdfDest), { recursive: true });
     if (path.resolve(sourcePath) !== path.resolve(finalPdfDest)) {
-      fs.copyFileSync(sourcePath, finalPdfDest);
       if (removeSourceAfterWrite) {
-        fs.unlinkSync(sourcePath);
+        moveFileSyncFast(sourcePath, finalPdfDest);
+      } else {
+        fs.copyFileSync(sourcePath, finalPdfDest);
       }
     }
     return finalPdfDest;
